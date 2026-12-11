@@ -91,8 +91,10 @@ def supervised_epoch(
 def play_episode(
     path: Path, features: PuzzleFeatures, model: CandidateQNetwork,
     vectors: FastTextSubsetVectors, rng: random.Random, epsilon: float = 0.0,
-    diagnostics: bool = False,
+    diagnostics: bool = False, feedback_rules: bool = False,
 ) -> tuple[dict, list[Transition]]:
+    """Play one puzzle. With ``feedback_rules`` the agent picks only among
+    guesses that earlier feedback has not ruled out; training never uses them."""
     puzzle = load_puzzle(path)
     env = ConnectionsEnv(puzzle)
     observation = env.reset(seed=7)
@@ -105,7 +107,8 @@ def play_episode(
             for index in range(len(features.candidates))
         }
     while observation.status == "in_progress":
-        legal = features.legal_indices(observation)
+        legal = (features.possible_indices(observation) if feedback_rules
+                 else features.legal_indices(observation))
         if not len(legal):
             raise RuntimeError(f"no legal candidate for {path.stem}")
         with torch.no_grad():
@@ -222,13 +225,14 @@ def summarize_diagnostics(results: list[dict]) -> dict:
 
 def evaluate(
     paths: list[Path], get_features, model: CandidateQNetwork,
-    vectors: FastTextSubsetVectors,
+    vectors: FastTextSubsetVectors, feedback_rules: bool = False,
 ) -> dict:
     model.eval()
     results = []
     for position, path in enumerate(paths, 1):
         result, _ = play_episode(path, get_features(path.stem), model, vectors,
-                                 random.Random(0), diagnostics=True)
+                                 random.Random(0), diagnostics=True,
+                                 feedback_rules=feedback_rules)
         results.append(result)
         if position % 25 == 0 or position == len(paths):
             print(f"Validation {position}/{len(paths)}", flush=True)
@@ -309,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rl-epochs", type=int, default=1)
     parser.add_argument("--evaluate-each-rl-epoch", action="store_true",
                         help="save validation results and a checkpoint after each RL pass")
+    parser.add_argument("--feedback-rules", action="store_true",
+                        help="in validation games, skip guesses that wrong-guess feedback "
+                        "has ruled out (training games never use this)")
     parser.add_argument("--train-limit", type=int)
     parser.add_argument("--validation-limit", type=int)
     parser.add_argument("--seed", type=int, default=7)
@@ -351,12 +358,14 @@ def main(argv: list[str] | None = None) -> int:
         if saved["vector_source_sha256"] != vectors.metadata.get("source_sha256"):
             raise ValueError("checkpoint vectors do not match current vector cache")
         model.load_state_dict(saved["model_state"])
-        evaluation = evaluate(validation_paths, get_features, model, vectors)
+        evaluation = evaluate(validation_paths, get_features, model, vectors,
+                              args.feedback_rules)
         report = {
             "method": "greedy validation diagnostics for saved candidate scorer",
             "checkpoint": str(args.evaluate_checkpoint),
             "seed": saved["seed"], "validation_count": len(validation_paths),
             "test_count_used": 0, "manifest_sha256": manifest_hash,
+            "feedback_rules": args.feedback_rules,
             "validation": evaluation,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -381,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
             "manifest_sha256": manifest_hash,
             "vector_source_sha256": vectors.metadata.get("source_sha256"),
         }, warm_path)
-    before_rl = evaluate(validation_paths, get_features, model, vectors)
+    before_rl = evaluate(validation_paths, get_features, model, vectors, args.feedback_rules)
     validation_by_rl_epoch = []
     for epoch in range(args.rl_epochs):
         rl_result = reinforcement_epoch(
@@ -389,7 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         training.append({"phase": "reinforcement", "epoch": epoch + 1, **rl_result})
         if args.evaluate_each_rl_epoch:
-            evaluation = evaluate(validation_paths, get_features, model, vectors)
+            evaluation = evaluate(validation_paths, get_features, model, vectors,
+                                  args.feedback_rules)
             validation_by_rl_epoch.append({"epoch": epoch + 1, **evaluation})
             epoch_path = args.output.with_name(
                 args.output.stem + f".epoch-{epoch + 1}" + args.output.suffix
@@ -402,7 +412,8 @@ def main(argv: list[str] | None = None) -> int:
             }, epoch_path)
     if args.rl_epochs:
         after_rl = (validation_by_rl_epoch[-1] if args.evaluate_each_rl_epoch
-                    else evaluate(validation_paths, get_features, model, vectors))
+                    else evaluate(validation_paths, get_features, model, vectors,
+                                  args.feedback_rules))
     else:
         after_rl = None
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -418,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         "test_count_used": 0,
         "manifest_sha256": manifest_hash,
         "vector_source_sha256": vectors.metadata.get("source_sha256"),
+        "feedback_rules": args.feedback_rules,
         "training": training,
         "validation_after_supervised": before_rl,
         "validation_after_rl": after_rl,

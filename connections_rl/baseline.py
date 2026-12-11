@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .agent_input import ClueEvidence, FourWords
 from .environment import GuessRecord, Observation
+from .feedback_rules import still_possible
 from .meanings import MeaningClueProvider
 from .word_forms import WordFormClueProvider
 
@@ -22,23 +23,30 @@ class ClueBaseline:
 
     This is an evaluation baseline, not the trainable RL agent. Scores are
     useful for inspecting evidence but are not probabilities of correctness.
+
+    It always skips guesses an "incorrect" result has ruled out. With
+    ``feedback_rules`` it also skips those a "one_away" result has ruled out.
     """
 
     def __init__(
-        self, meanings: MeaningClueProvider, forms: WordFormClueProvider
+        self, meanings: MeaningClueProvider, forms: WordFormClueProvider,
+        feedback_rules: bool = False,
     ) -> None:
         self._meanings = meanings
         self._forms = forms
+        self._feedback_rules = feedback_rules
 
     def rank(
         self, observation: Observation, legal_guesses: tuple[FourWords, ...]
     ) -> tuple[CandidateScore, ...]:
         if observation.status != "in_progress":
             return ()
+        history = observation.guess_history
+        possible = still_possible(legal_guesses, self._feedback_in_force(history))
         scored = [
-            self.score(guess, observation.guess_history)
-            for guess in legal_guesses
-            if not _ruled_out(guess, observation.guess_history)
+            self.score(guess, history)
+            for guess, keep in zip(legal_guesses, possible)
+            if keep
         ]
         return tuple(sorted(scored, key=lambda item: (-item.value, tuple(sorted(item.words)))))
 
@@ -78,11 +86,8 @@ class ClueBaseline:
         value = max(taxonomy, 0.85 * edited) + 0.3 * vector + 0.2 * affix + one_away_hint
         return CandidateScore(words, value, evidence)
 
-
-def _ruled_out(words: FourWords, history: tuple[GuessRecord, ...]) -> bool:
-    """An 'incorrect' guess had at most two words from every unsolved group."""
-    return any(
-        record.feedback == "incorrect"
-        and len(set(words).intersection(record.words)) >= 3
-        for record in history
-    )
+    def _feedback_in_force(self, history: tuple[GuessRecord, ...]) -> tuple[GuessRecord, ...]:
+        """Without the switch, keep the original behavior: use only 'incorrect' results."""
+        if self._feedback_rules:
+            return history
+        return tuple(record for record in history if record.feedback == "incorrect")

@@ -7,12 +7,27 @@ from pathlib import Path
 
 import torch
 
-from .environment import ConnectionsEnv
-from .knowledge import FastTextSubsetVectors, WordNetKnowledgeCache
+from .environment import ConnectionsEnv, Observation
+from .knowledge import FastTextSubsetVectors, VectorSource, WordNetKnowledgeCache
 from .meanings import MeaningClueProvider
-from .network import CandidateQNetwork, load_or_build_features, score_candidates
+from .network import (
+    CandidateQNetwork, PuzzleFeatures, load_or_build_features, score_candidates,
+)
 from .puzzle import load_puzzle
 from .word_forms import WordFormClueProvider
+
+
+def choose_action(
+    model: CandidateQNetwork, features: PuzzleFeatures, observation: Observation,
+    vectors: VectorSource, feedback_rules: bool = False,
+) -> int:
+    """Return the candidate index with the highest score among legal guesses,
+    or with ``feedback_rules`` among those the feedback has not ruled out."""
+    candidates = (features.possible_indices(observation) if feedback_rules
+                  else features.legal_indices(observation))
+    with torch.no_grad():
+        scores = score_candidates(model, features, observation, candidates, vectors)
+    return int(candidates[int(torch.argmax(scores))])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--feature-cache", type=Path,
                         default=Path(".venv/features/nyt-v1"))
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--feedback-rules", action="store_true",
+                        help="skip guesses that wrong-guess feedback has ruled out")
     args = parser.parse_args(argv)
 
     import nltk
@@ -47,10 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     observation = env.reset(seed=args.seed)
     total_reward = 0.0
     while observation.status == "in_progress":
-        legal = features.legal_indices(observation)
-        with torch.no_grad():
-            scores = score_candidates(model, features, observation, legal, vectors)
-        index = int(legal[int(torch.argmax(scores))])
+        index = choose_action(model, features, observation, vectors, args.feedback_rules)
         guess = features.guess(index)
         result = env.step(guess)
         total_reward += result.reward
