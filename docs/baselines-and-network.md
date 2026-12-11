@@ -2,7 +2,7 @@
 
 [← back to the README](../README.md)
 
-All numbers here are on the 141 validation puzzles with seed 7 unless stated otherwise. The 100 held-out test puzzles have not been used.
+All numbers here are on the 141 validation puzzles with seed 7 unless stated otherwise. No agent has played the 100 held-out test puzzles. The fastText vector cache below does cover their words: it holds pretrained vectors only, not which words go together.
 
 ## The rule baseline
 

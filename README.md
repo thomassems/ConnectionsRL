@@ -43,7 +43,9 @@ Every agent sees exactly the same observation and none of them can see the group
 | **Trained network** | A 321,793-parameter scorer over pooled word vectors, clue summaries and the game history. Supervised warm start on real groups, then DQN updates from playing training puzzles. |
 | **Language model** | A language model given the same observation in prose, replying with a four-word JSON guess. Not an RL agent, but a reference point and an upper bound. |
 
-The 717 puzzles are split chronologically: 476 for training (through September 2024), 141 for validation (October 2024 – February 2025), and **100 held-out test puzzles that nothing below has ever touched**. Every number here is a validation number.
+The 717 puzzles are split chronologically: 476 for training (through September 2024), 141 for validation (October 2024 – February 2025), and **100 held-out test puzzles that no agent has played**. Every number here is a validation number.
+
+One thing does touch the test puzzles. I built the fastText vector cache from the words in every puzzle, test included. That covers the displayed words, the category titles and the WordNet definitions of the words. The cache holds only pretrained vectors for those words, not which words go together.
 
 ## Results
 
@@ -52,6 +54,8 @@ The 717 puzzles are split chronologically: 476 for training (through September 2
 The first three agents all work the same way underneath. Each one describes a candidate guess with a handful of hand-chosen measurements, called features: do these four words share a WordNet category, a prefix, a similar word vector? Then it scores the guess from those numbers. All three lose most of their games. The rule baseline wins 6 of 141. Adding vectors buys four more wins. Training a network on top of those same features roughly triples the baseline, to 19 wins on average. That is real progress, and still a loss rate above 85%. The language model wins 45.7 on average, about a third of the board, playing the identical game through the identical environment.
 
 The fourth bar is the same trained network with two feedback rules added at play time, and no retraining: 27.7 wins on average. [Feedback rules](#feedback-rules) below explains them.
+
+The 45.7 comes from three runs of an earlier version of the language-model agent (commit `0070907`). That was before it got the one-away hint (`0356b88`) and before it returned a reason with each guess (`75b26d2`). No saved 141-puzzle run uses the current version.
 
 ### The purple problem
 
@@ -68,6 +72,8 @@ That gap is not a learning gap. WordNet and word vectors encode what words *mean
 ![Validation wins after 0, 1, 2 and 3 RL passes across three seeds: mean 14.3, 18.7, 21.0, 21.0](docs/assets/rl-passes.svg)
 
 Resuming three supervised checkpoints and replaying all 476 training puzzles gains most of its ground in the first pass, a little more in the second, and nothing in the third. Individual puzzles moved in both directions throughout. Crucially, extra RL did *not* improve purple recognition. It got slightly worse, which is the same message from a different angle.
+
+These are separate runs from the 19.0 above, so one pass here gives 18.7 (22 / 18 / 16) rather than 19.0 (16 / 22 / 19). The first runs went from supervised training straight into RL with the same optimizer. These restarted from the saved supervised checkpoints with a fresh one.
 
 ### Feedback rules
 
