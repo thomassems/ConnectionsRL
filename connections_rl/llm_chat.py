@@ -1,7 +1,8 @@
 """Talk to a model provider through the Anthropic Messages format.
 
 The solver depends only on the ``ChatModel`` protocol, so the game logic runs
-offline with fake models. ``AnthropicChat`` is the real implementation.
+offline with fake models. ``AnthropicChat`` is the real implementation. It
+turns SDK failures into ``ProviderError`` so a run can record them per puzzle.
 """
 
 from __future__ import annotations
@@ -35,6 +36,11 @@ PROVIDERS: dict[str, ProviderConfig] = {
     },
 }
 
+# Seconds to wait for one model reply. Long enough for a reasoning model's
+# turn, short enough that a dead connection does not hang a run.
+DEFAULT_TIMEOUT_SECONDS = 300.0
+
+
 @dataclass(frozen=True)
 class Completion:
     """A model reply plus token accounting and why the model stopped."""
@@ -52,6 +58,28 @@ class ChatModel(Protocol):
         ...
 
 
+class ProviderError(Exception):
+    """A call to the model provider failed: network, timeout, rate limit or server error.
+
+    The message names the error type only, never the provider's response body.
+    The original SDK error is kept as ``__cause__``.
+    """
+
+
+def _provider_error_types() -> tuple[type[Exception], ...]:
+    try:
+        import anthropic  # noqa: PLC0415 - optional dependency
+    except ImportError:
+        return ()
+    return (anthropic.APIError,)
+
+
+def _describe(error: Exception) -> str:
+    status = getattr(error, "status_code", None)
+    name = type(error).__name__
+    return f"{name} (HTTP {status})" if isinstance(status, int) else name
+
+
 class AnthropicChat:
     """A ``ChatModel`` backed by the Anthropic Messages API.
 
@@ -62,7 +90,8 @@ class AnthropicChat:
 
     The SDK is imported lazily so the rest of the package (and its tests) do
     not depend on the optional ``anthropic`` package. Pass a preconstructed
-    ``client`` to reuse one across puzzles or to inject a stub.
+    ``client`` to reuse one across puzzles or to inject a stub. ``timeout``
+    applies only to a client built here.
     """
 
     def __init__(
@@ -74,6 +103,7 @@ class AnthropicChat:
         client: object | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
         self.model = model
         self.max_tokens = max_tokens
@@ -82,13 +112,14 @@ class AnthropicChat:
         if client is None:
             import anthropic  # noqa: PLC0415 - optional dependency
 
-            options: dict = {}
+            options: dict = {"timeout": timeout}
             if base_url is not None:
                 options["base_url"] = base_url
             if api_key is not None:
                 options["api_key"] = api_key
             client = anthropic.Anthropic(**options)
         self._client = client
+        self._provider_errors = _provider_error_types()
 
     def complete(self, system: str, messages: list[dict]) -> Completion:
         params: dict = {
@@ -103,7 +134,10 @@ class AnthropicChat:
             # The installed SDK doesn't expose ``temperature`` as a typed
             # argument, so pass it through the raw request body instead.
             params["extra_body"] = {"temperature": self.temperature}
-        response = self._client.messages.create(**params)  # type: ignore[union-attr]
+        try:
+            response = self._client.messages.create(**params)  # type: ignore[union-attr]
+        except self._provider_errors as error:
+            raise ProviderError(_describe(error)) from error
         stop_reason = getattr(response, "stop_reason", None)
         if not isinstance(stop_reason, str):
             stop_reason = None

@@ -8,9 +8,9 @@ from the same observation the environment exposes to any agent.
 
 The solver is decoupled from the Anthropic SDK through the ``ChatModel``
 protocol so the game logic can be exercised offline with a fake model.
-Reading replies, checking guesses and talking to the provider live in the
-``llm_reply``, ``llm_guess_check`` and ``llm_chat`` modules; their public names
-are re-exported here.
+Reading replies, checking guesses, talking to the provider and keeping a run
+safe from crashes live in the ``llm_reply``, ``llm_guess_check``, ``llm_chat``
+and ``llm_run`` modules; their public names are re-exported here.
 """
 
 from __future__ import annotations
@@ -20,10 +20,12 @@ import hashlib
 import json
 import os
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn, get_args
 
 from .environment import ConnectionsEnv, GuessRecord, Observation
 from .llm_chat import (
@@ -31,6 +33,7 @@ from .llm_chat import (
     AnthropicChat,
     ChatModel,
     Completion,
+    ProviderError,
 )
 from .llm_guess_check import (
     FourWords,
@@ -40,7 +43,19 @@ from .llm_guess_check import (
     check_guess,
 )
 from .llm_reply import extract_rationale, parse_guess, parse_reason, proposed_words
-from .puzzle import load_puzzle
+from .llm_run import (
+    FreshRun,
+    Refusal,
+    ResumedRun,
+    append_result,
+    error_result,
+    plan_start,
+    progress_path,
+    read_git_commit,
+    read_progress,
+    start_progress,
+)
+from .puzzle import Group, load_puzzle
 from .rewards import RewardConfig
 
 __all__ = [
@@ -54,7 +69,9 @@ __all__ = [
     "Completion",
     "GuessDecision",
     "LLMSolver",
+    "ProviderError",
     "active_one_away",
+    "build_parser",
     "build_prompt",
     "estimate_cost",
     "extract_rationale",
@@ -63,9 +80,13 @@ __all__ = [
     "parse_guess",
     "parse_reason",
     "play_puzzle",
+    "prompt_sha256",
     "retry_message",
+    "run_from_args",
     "summarize",
 ]
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Published API prices in USD per million (input, output) tokens, for the
 # rough cost estimate in the report. Unlisted models simply skip the estimate.
@@ -190,6 +211,35 @@ def retry_message(rejection: IllegalGuess) -> str:
         words=", ".join(rejection.words), count=len(rejection.words)
     )
     return f"That was not a legal guess. {problem} {RETRY_RULES}"
+
+
+def _sample_observation() -> Observation:
+    """A fixed mid-game state that shows every part of the turn prompt."""
+    solved = Group("SAMPLE GROUP", "yellow", ("A1", "A2", "A3", "A4"))
+    history = (
+        GuessRecord(("A1", "A2", "A3", "A4"), "correct", solved),
+        GuessRecord(("B1", "C1", "D1", "B2"), "incorrect"),
+        GuessRecord(("B1", "B2", "B3", "C1"), "one_away"),
+    )
+    remaining = tuple(f"{letter}{number}" for letter in "BCD" for number in range(1, 5))
+    return Observation(remaining, (solved,), 2, history, "in_progress")
+
+
+def prompt_sha256() -> str:
+    """Fingerprint every fixed text the model reads.
+
+    This hashes the system prompt, the turn prompt rendered for one fixed
+    sample game (with the one-away hint shown) and every retry message. Any
+    change in wording gives a new hash. The hint setting is not part of it:
+    reports record ``one_away_hint`` on its own.
+    """
+    rejections = [IllegalGuess(reason, ("WORD",)) for reason in get_args(RejectionReason)]
+    texts = [
+        SYSTEM_PROMPT,
+        build_prompt(_sample_observation(), one_away_hint=True),
+        *(retry_message(rejection) for rejection in rejections),
+    ]
+    return hashlib.sha256(json.dumps(texts).encode("utf-8")).hexdigest()
 
 
 def _check_reply(text: str, observation: Observation) -> LegalGuess | IllegalGuess:
@@ -322,6 +372,7 @@ COLORS = ("yellow", "green", "blue", "purple")
 
 
 def summarize(results: list[dict]) -> dict:
+    """Aggregate puzzle results. A puzzle with status ``error`` counts as not won."""
     wins = sum(result["status"] == "won" for result in results)
     color_counts = Counter(
         guess["revealed_color"] for result in results for guess in result["guesses"]
@@ -351,6 +402,7 @@ def summarize(results: list[dict]) -> dict:
         "fallback_guesses": sum(
             guess["fell_back"] for result in results for guess in result["guesses"]
         ),
+        "errors": sum(result["status"] == "error" for result in results),
     }
 
 
@@ -386,7 +438,7 @@ def _validation_paths(puzzles: Path, split: Path) -> tuple[list[Path], str | Non
     return [puzzles / f"{name}.json" for name in data["splits"]["validation"]], digest
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--puzzles", type=Path, default=Path("data/puzzles/nyt"))
     parser.add_argument("--split", type=Path, default=Path("data/splits/nyt-v1.json"))
@@ -410,46 +462,35 @@ def main(argv: list[str] | None = None) -> int:
                         help="play only the first N validation puzzles")
     parser.add_argument("--puzzle", type=Path,
                         help="play a single puzzle file instead of the validation split")
-    args = parser.parse_args(argv)
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit must be positive")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue the run saved in the output's .partial.jsonl file, "
+                             "skipping puzzles it already finished")
+    return parser
 
+
+def _model_and_effort(args: argparse.Namespace) -> tuple[str, str | None]:
     provider = PROVIDERS[args.provider]
-    model = args.model or provider["default_model"]
     effort = args.effort if provider["supports_effort"] else None
-    load_env_file(args.env_file)
-    api_key = os.environ.get(provider["api_key_env"])
-    if not api_key:
-        parser.error(
-            f"set {provider['api_key_env']} (in the environment or {args.env_file}) "
-            f"to call the {args.provider} API"
-        )
+    return args.model or provider["default_model"], effort
 
+
+def _puzzle_paths(args: argparse.Namespace,
+                  fail: Callable[[str], NoReturn]) -> tuple[list[Path], str | None]:
     if args.puzzle is not None:
-        paths = [args.puzzle]
-        manifest_hash = None
-    else:
-        paths, manifest_hash = _validation_paths(args.puzzles, args.split)
-        if args.limit is not None:
-            paths = paths[:args.limit]
+        return [args.puzzle], None
+    paths, manifest_hash = _validation_paths(args.puzzles, args.split)
+    if args.limit is not None:
+        paths = paths[:args.limit]
     if not paths:
-        parser.error("no puzzles to play")
+        fail("no puzzles to play")
+    return paths, manifest_hash
 
-    chat = AnthropicChat(
-        model=model, max_tokens=args.max_tokens, effort=effort,
-        temperature=args.temperature,
-        base_url=provider["base_url"], api_key=api_key,
-    )
-    solver = LLMSolver(chat, max_invalid_retries=args.max_invalid_retries,
-                       one_away_hint=args.one_away_hint)
-    results = []
-    for position, path in enumerate(paths, 1):
-        results.append(play_puzzle(path, solver, args.seed))
-        print(f"Played {position}/{len(paths)}: {results[-1]['puzzle_id']} "
-              f"({results[-1]['status']}, {results[-1]['groups_solved']}/4)", flush=True)
 
-    report = summarize(results)
-    report.update({
+def _run_metadata(args: argparse.Namespace, manifest_hash: str | None,
+                  git_commit: str, created_at: str) -> dict:
+    """Everything needed to tie a report to the settings and code that made it."""
+    model, effort = _model_and_effort(args)
+    return {
         "agent": "llm",
         "provider": args.provider,
         "model": model,
@@ -460,22 +501,127 @@ def main(argv: list[str] | None = None) -> int:
         "split": "validation" if args.puzzle is None else "single",
         "test_count_used": 0,
         "manifest_sha256": manifest_hash,
-        "input_tokens": solver.input_tokens,
-        "output_tokens": solver.output_tokens,
-        "estimated_cost_usd": estimate_cost(model, solver.input_tokens, solver.output_tokens),
+        "max_tokens": args.max_tokens,
+        "max_invalid_retries": args.max_invalid_retries,
+        "prompt_sha256": prompt_sha256(),
+        "git_commit": git_commit,
+        "created_at": created_at,
+    }
+
+
+def _play_counting_tokens(path: Path, puzzle_id: str, solver: LLMSolver, seed: int) -> dict:
+    """Play one puzzle and add its token counts; a provider error becomes an error result."""
+    input_before, output_before = solver.input_tokens, solver.output_tokens
+    try:
+        result = play_puzzle(path, solver, seed)
+    except ProviderError as error:
+        result = error_result(puzzle_id, error)
+    return {
+        **result,
+        "input_tokens": solver.input_tokens - input_before,
+        "output_tokens": solver.output_tokens - output_before,
+    }
+
+
+def _play_all(paths: list[Path], solver: LLMSolver, seed: int,
+              finished: dict[str, dict], record: Callable[[dict], None]) -> list[dict]:
+    """Play every puzzle not already finished, recording each result as it ends."""
+    results = []
+    for position, path in enumerate(paths, 1):
+        puzzle_id = load_puzzle(path).puzzle_id
+        if puzzle_id in finished:
+            results.append(finished[puzzle_id])
+            continue
+        result = _play_counting_tokens(path, puzzle_id, solver, seed)
+        record(result)
+        results.append(result)
+        print(f"Played {position}/{len(paths)}: {puzzle_id} "
+              f"({result['status']}, {result['groups_solved']}/4)", flush=True)
+    return results
+
+
+def _final_report(metadata: dict, results: list[dict]) -> dict:
+    input_tokens = sum(result.get("input_tokens", 0) for result in results)
+    output_tokens = sum(result.get("output_tokens", 0) for result in results)
+    return {
+        **summarize(results),
+        **metadata,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "estimated_cost_usd": estimate_cost(metadata["model"], input_tokens, output_tokens),
         "results": results,
-    })
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    }
+
+
+def _print_summary(report: dict, output: Path) -> None:
     cost = report["estimated_cost_usd"]
     print(
         f"Wins: {report['wins']}/{report['count']} ({report['win_rate']:.1%}); "
         f"mean groups: {report['mean_groups_solved']:.2f}; "
         f"mean reward: {report['mean_reward']:+.2f}"
+        + (f"; errors: {report['errors']}" if report["errors"] else "")
         + (f"; est. cost ${cost:.2f}" if cost is not None else "")
     )
-    print(f"Saved report to {args.output}")
+    print(f"Saved report to {output}")
+
+
+def run_from_args(
+    args: argparse.Namespace,
+    chat: ChatModel,
+    *,
+    git_commit: str,
+    created_at: str,
+    fail: Callable[[str], NoReturn],
+) -> int:
+    """Play the chosen puzzles with ``chat`` and write the report.
+
+    Each finished puzzle is appended to the progress file first, so a crash
+    loses at most the puzzle in play. ``fail`` reports a setup problem and
+    does not return (the CLI passes ``parser.error``).
+    """
+    paths, manifest_hash = _puzzle_paths(args, fail)
+    metadata = _run_metadata(args, manifest_hash, git_commit, created_at)
+    log = progress_path(args.output)
+    start = plan_start(read_progress(log), metadata, args.resume, log)
+    if isinstance(start, Refusal):
+        fail(start.reason)
+    if isinstance(start, FreshRun):
+        start_progress(log, start.metadata)
+    finished = start.finished if isinstance(start, ResumedRun) else {}
+    solver = LLMSolver(chat, max_invalid_retries=args.max_invalid_retries,
+                       one_away_hint=args.one_away_hint)
+    results = _play_all(paths, solver, args.seed, finished,
+                        lambda result: append_result(log, result))
+    report = _final_report(start.metadata, results)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _print_summary(report, args.output)
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+
+    provider = PROVIDERS[args.provider]
+    model, effort = _model_and_effort(args)
+    load_env_file(args.env_file)
+    api_key = os.environ.get(provider["api_key_env"])
+    if not api_key:
+        parser.error(
+            f"set {provider['api_key_env']} (in the environment or {args.env_file}) "
+            f"to call the {args.provider} API"
+        )
+    chat = AnthropicChat(
+        model=model, max_tokens=args.max_tokens, effort=effort,
+        temperature=args.temperature,
+        base_url=provider["base_url"], api_key=api_key,
+    )
+    created_at = datetime.now(UTC).isoformat(timespec="seconds")
+    return run_from_args(args, chat, git_commit=read_git_commit(REPO_ROOT),
+                         created_at=created_at, fail=parser.error)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from connections_rl import llm_solver
 from connections_rl.environment import ConnectionsEnv, GuessRecord, Observation
 from connections_rl.llm_solver import (
     PROVIDERS,
@@ -17,12 +19,14 @@ from connections_rl.llm_solver import (
     Completion,
     GuessDecision,
     LLMSolver,
+    ProviderError,
     active_one_away,
     build_prompt,
     estimate_cost,
     load_env_file,
     parse_guess,
     play_puzzle,
+    prompt_sha256,
     summarize,
 )
 from connections_rl.puzzle import load_puzzle
@@ -435,6 +439,43 @@ class TurnRecordTests(unittest.TestCase):
         self.assertEqual(turn["last_reply"], 'These are fruits. {"words": ["X"]}')
 
 
+class PromptFingerprintTests(unittest.TestCase):
+    def test_is_a_stable_sha256_hex_digest(self) -> None:
+        digest = prompt_sha256()
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(digest, prompt_sha256())
+
+    def test_changes_when_the_system_prompt_changes(self) -> None:
+        before = prompt_sha256()
+        with mock.patch.object(llm_solver, "SYSTEM_PROMPT", "A different prompt."):
+            self.assertNotEqual(prompt_sha256(), before)
+
+    def test_changes_when_the_turn_template_changes(self) -> None:
+        before = prompt_sha256()
+        with mock.patch.object(llm_solver, "REPLY_INSTRUCTION", "Reply somehow."):
+            self.assertNotEqual(prompt_sha256(), before)
+
+    def test_changes_when_the_retry_wording_changes(self) -> None:
+        before = prompt_sha256()
+        with mock.patch.object(llm_solver, "RETRY_RULES", "Try again."):
+            self.assertNotEqual(prompt_sha256(), before)
+
+
+class ErrorSummaryTests(unittest.TestCase):
+    def test_summary_counts_error_puzzles_as_not_won(self) -> None:
+        won = play_puzzle(EXAMPLE, LLMSolver(PerfectModel(EXAMPLE)), seed=7)
+        error = {"puzzle_id": "x", "status": "error", "groups_solved": 0, "mistakes": 0,
+                 "turns": 0, "total_reward": 0.0, "guesses": [], "error": "APITimeoutError"}
+        report = summarize([won, error])
+        self.assertEqual(report["errors"], 1)
+        self.assertEqual(report["count"], 2)
+        self.assertEqual(report["wins"], 1)
+
+    def test_summary_reports_zero_errors_for_a_clean_run(self) -> None:
+        won = play_puzzle(EXAMPLE, LLMSolver(PerfectModel(EXAMPLE)), seed=7)
+        self.assertEqual(summarize([won])["errors"], 0)
+
+
 class ResponseClient:
     """A stub client whose ``messages.create`` returns or raises what it is given."""
 
@@ -457,6 +498,9 @@ def _response(stop_reason, text='{"words": ["A","B","C","D"]}'):
     )
 
 
+HAS_ANTHROPIC = importlib.util.find_spec("anthropic") is not None
+
+
 class AnthropicChatTests(unittest.TestCase):
     def test_the_stop_reason_is_recorded(self) -> None:
         chat = AnthropicChat(client=ResponseClient(_response("max_tokens")))
@@ -471,6 +515,34 @@ class AnthropicChatTests(unittest.TestCase):
     def test_a_non_string_stop_reason_is_dropped(self) -> None:
         completion = AnthropicChat(client=ResponseClient(_response(42))).complete("s", [])
         self.assertIsNone(completion.stop_reason)
+
+    @unittest.skipUnless(HAS_ANTHROPIC, "needs the optional anthropic package")
+    def test_sdk_errors_become_provider_errors_that_keep_the_cause(self) -> None:
+        import anthropic
+
+        sdk_error = anthropic.APITimeoutError(request=None)
+        chat = AnthropicChat(client=ResponseClient(error=sdk_error))
+        with self.assertRaises(ProviderError) as caught:
+            chat.complete("sys", [])
+        self.assertIs(caught.exception.__cause__, sdk_error)
+        self.assertEqual(str(caught.exception), "APITimeoutError")
+
+    def test_other_errors_are_not_wrapped(self) -> None:
+        chat = AnthropicChat(client=ResponseClient(error=KeyError("bug")))
+        with self.assertRaises(KeyError):
+            chat.complete("sys", [])
+
+    @unittest.skipUnless(HAS_ANTHROPIC, "needs the optional anthropic package")
+    def test_the_client_is_built_with_an_explicit_timeout(self) -> None:
+        with mock.patch("anthropic.Anthropic") as client_class:
+            AnthropicChat(api_key="made-up")
+        self.assertEqual(client_class.call_args.kwargs["timeout"], 300.0)
+
+    @unittest.skipUnless(HAS_ANTHROPIC, "needs the optional anthropic package")
+    def test_the_timeout_can_be_chosen(self) -> None:
+        with mock.patch("anthropic.Anthropic") as client_class:
+            AnthropicChat(api_key="made-up", timeout=30.0)
+        self.assertEqual(client_class.call_args.kwargs["timeout"], 30.0)
 
 
 if __name__ == "__main__":
