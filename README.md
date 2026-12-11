@@ -47,15 +47,17 @@ The 717 puzzles are split chronologically: 476 for training (through September 2
 
 ## Results
 
-![Puzzles won out of 141: rule baseline 6, plus fastText vectors 10, trained network 19.0 on average across three seeds, language model 45.7 on average across three runs](docs/assets/wins-by-agent.svg)
+![Puzzles won out of 141: rule baseline 6, plus fastText vectors 10, trained network 19.0 on average across three seeds, the same network with feedback rules 27.7, language model 45.7 on average across three runs](docs/assets/wins-by-agent.svg)
 
 The first three agents all work the same way underneath. Each one describes a candidate guess with a handful of hand-chosen measurements, called features: do these four words share a WordNet category, a prefix, a similar word vector? Then it scores the guess from those numbers. All three lose most of their games. The rule baseline wins 6 of 141. Adding vectors buys four more wins. Training a network on top of those same features roughly triples the baseline, to 19 wins on average. That is real progress, and still a loss rate above 85%. The language model wins 45.7 on average, about a third of the board, playing the identical game through the identical environment.
+
+The fourth bar is the same trained network with two feedback rules added at play time, and no retraining: 27.7 wins on average. [Feedback rules](#feedback-rules) below explains them.
 
 ### The purple problem
 
 Connections colors its categories by difficulty: yellow is the gentlest, purple is usually wordplay (hidden words, homophones, "___ CHIP") rather than meaning.
 
-![Share of groups solved by color. Rule baseline: yellow 19%, green 27%, blue 12%, purple 7%. Plus vectors: 26, 30, 16, 9. Trained network: 46, 40, 22, 15. Language model: 71, 55, 41, 35](docs/assets/solve-rate-by-color.svg)
+![Share of groups solved by color. Rule baseline: yellow 19%, green 27%, blue 12%, purple 7%. Plus vectors: 26, 30, 16, 9. Trained network: 46, 40, 22, 15. Trained network with feedback rules: 50, 43, 28, 22. Language model: 71, 55, 41, 35](docs/assets/solve-rate-by-color.svg)
 
 This is the finding the whole project turns on. Every agent degrades from yellow to purple, which is expected, since that is what the colors mean. What is not expected is the *shape* of the fall. The feature-based agents collapse: the trained network solves 46% of yellow groups and 15% of purple ones, and before its first guess only 4, 2 and 0 of the 141 purple groups rank in its top ten candidates, depending on the seed. The language model holds 35% on purple.
 
@@ -67,9 +69,29 @@ That gap is not a learning gap. WordNet and word vectors encode what words *mean
 
 Resuming three supervised checkpoints and replaying all 476 training puzzles gains most of its ground in the first pass, a little more in the second, and nothing in the third. Individual puzzles moved in both directions throughout. Crucially, extra RL did *not* improve purple recognition. It got slightly worse, which is the same message from a different angle.
 
+### Feedback rules
+
+A wrong guess still tells you something. The trained network mostly ignored it (see "couldn't take a hint" below). Two rules follow from the feedback exactly:
+
+- After a plain wrong guess, no group can share three or more of its words. If one did, the game would have said "one away".
+- After a "one away", one group holds three of its words and another group holds the fourth. So no group can share exactly two of its words.
+
+I added these rules as a mask: a filter that hides every guess the feedback has already ruled out, so the agent picks its best guess from the rest. Nothing is retrained. The `--feedback-rules` switch turns the mask on, and every new report records whether it was on.
+
+| 141 validation puzzles | Rules off | Rules on |
+| --- | ---: | ---: |
+| Trained network (supervised, then DQN), seeds 7 / 17 / 27 | 16 / 22 / 19, mean 19.0 | 27 / 24 / 32, mean 27.7 |
+| Supervised warm start only, same seeds | 14 / 12 / 17, mean 14.3 | 29 / 24 / 28, mean 27.0 |
+| Rule baseline | 6 | 6 |
+| + fastText vectors | 10 | 11 |
+
+The supervised-only network already reaches about 27 wins with the rules. So most of what DQN seemed to add (14.3 to 19.0) was this logic, learned only in part. The rule baselines barely move, because they already skipped guesses that a plain wrong guess ruled out. Only the one-away rule is new to them.
+
+Two cautions. I found these rules while looking at validation games, so validation is not a clean test of them. And with 141 puzzles, a difference of less than about 4 wins is noise. The held-out test puzzles are still unplayed.
+
 ### What else came out of it
 
-- **The network couldn't take a hint.** A "one away" proves three of your four words belong together. Across a seed-7 validation run the network kept three of the four on only 24 of 180 follow-up guesses, and 41 of its 54 one-group losses contained a one-away it then walked away from. An inference-time recovery policy is the clearest unclaimed win here.
+- **The network couldn't take a hint.** A "one away" proves three of your four words belong together. Across a seed-7 validation run the network kept three of the four on only 24 of 180 follow-up guesses, and 41 of its 54 one-group losses contained a one-away it then walked away from. Masking out the guesses that feedback has ruled out, with no retraining, lifted the three seeds from 19.0 to 27.7 wins ([Feedback rules](#feedback-rules)).
 - **RL did learn to use negative feedback.** The share of follow-ups reusing three or more words from a guess already known to be wrong fell from 326/643 to 69/612 after DQN. That inference is free and the network picked it up.
 - **One language-model run tells you very little.** Three runs of the same model on the same 141 puzzles won 51, 38 and 48. Only 21 puzzles were won every time; 72 were won at least once. Any comparison of two configurations needs repeats to mean anything.
 - **It's cheap.** A full 141-puzzle validation run with `deepseek-chat` costs about $0.11.

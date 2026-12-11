@@ -27,6 +27,16 @@ All numbers here are on the 141 validation puzzles with seed 7 unless stated oth
 
 Reports: `reports/wordnet_baseline_validation.json`, `reports/fasttext_wordnet_baseline_validation.json`.
 
+The baseline always skips guesses that an `incorrect` result has ruled out (three or more shared words). `--feedback-rules` also skips guesses that a `one_away` result has ruled out (exactly two shared words); see [Feedback rules](#feedback-rules) below. It is off by default, so the commands above still reproduce the table. Every report records the setting as `feedback_rules`.
+
+| 141 validation puzzles, seed 7, `--feedback-rules` | WordNet only | WordNet + fastText |
+| --- | ---: | ---: |
+| Puzzle wins | 6 | 11 |
+| Mean groups solved | 0.68 | 0.88 |
+| Groups solved by color | Y 27 · G 39 · B 19 · P 11 | Y 40 · G 44 · B 25 · P 15 |
+
+Reports: `reports/wordnet_baseline_feedback_rules_validation.json`, `reports/fasttext_wordnet_baseline_feedback_rules_validation.json`.
+
 An earlier pair of runs used a different 100-puzzle benchmark (January 1 – February 19 of 2024 and 2025) and is kept for reference in `reports/wordnet_baseline_100.json` and `reports/fasttext_wordnet_baseline_100.json`: 6 and 9 wins, 0.70 and 0.86 mean groups. Those puzzle sets are **not** the validation split, so they are not comparable with anything else in this repository.
 
 ## The fastText vector cache
@@ -76,7 +86,7 @@ Watch one validation puzzle:
 .venv/bin/python -m connections_rl.play_network --puzzle data/puzzles/nyt/nyt-2024-10-01.json
 ```
 
-Pass `--checkpoint .venv/checkpoints/candidate_q.supervised.pt` to compare the warm-start model with the DQN model on the same puzzle.
+Pass `--checkpoint .venv/checkpoints/candidate_q.supervised.pt` to compare the warm-start model with the DQN model on the same puzzle. Add `--feedback-rules` to skip guesses the feedback has ruled out.
 
 ### Warm start vs. DQN
 
@@ -146,4 +156,35 @@ The second pass improved average validation performance; the third did not impro
 
 A "one away" proves exactly three of the four guessed words share a group, the strongest in-game hint available. The network almost never used it. Across the seed-7 validation run it kept three of the four words on only 24 of 180 follow-up guesses, and 41 of its 54 one-group losses contained a one-away it then abandoned.
 
-An inference-time recovery policy for the network is the clearest unclaimed improvement here. The equivalent nudge for the language model is described in [the language-model doc](llm-agent.md#one-away-recovery) and helps much less there, because that agent already recovers on its own.
+Masking out the guesses that feedback has ruled out, with no retraining, lifted the three seeds from 19.0 to 27.7 wins (next section). The equivalent nudge for the language model is described in [the language-model doc](llm-agent.md#one-away-recovery) and helps much less there, because that agent already recovers on its own.
+
+### Feedback rules
+
+Two exact rules follow from how the game grades a wrong guess:
+
+- After `incorrect`, every true group shares at most two words with that guess. A candidate sharing three or more of its words is ruled out.
+- After `one_away`, one true group holds three of its words and another holds the fourth. A candidate sharing exactly two of its words is ruled out.
+
+`connections_rl/feedback_rules.py` applies both rules to a list of candidates and returns which are still possible. Real feedback always leaves the unsolved groups possible, so the result is never empty; a hand-made history that rules out every candidate raises `ValueError`. With `--feedback-rules`, the network picks its highest-scoring guess among those that survive: a mask over the legal guesses. Training is unchanged: RL exploration and the DQN target still use every legal guess.
+
+Replay the saved checkpoints with the rules:
+
+```sh
+.venv/bin/python -m connections_rl.train \
+  --evaluate-checkpoint .venv/checkpoints/candidate_q.pt \
+  --feedback-rules \
+  --report reports/network_feedback_rules_seed7_rl.json
+```
+
+| Checkpoint | Wins, seeds 7 / 17 / 27, rules off → on | Mean wins, off → on | Mean groups solved, off → on |
+| --- | ---: | ---: | ---: |
+| After DQN | 16 / 22 / 19 → 27 / 24 / 32 | 19.0 → 27.7 | 1.24 → 1.44 |
+| Supervised warm start only | 14 / 12 / 17 → 29 / 24 / 28 | 14.3 → 27.0 | 0.94 → 1.33 |
+
+A rerun with the rules off matched the earlier reports puzzle for puzzle. With the rules, the warm-start checkpoints alone reach about 27 wins, the same as the DQN checkpoints. So most of the measured DQN gain (14.3 to 19.0) was this feedback logic, which DQN had learned only in part. With the rules on, the DQN checkpoints solved 22% of purple groups on average, up from 15%.
+
+In these reports the per-turn diagnostics count and rank only the guesses the rules still allow, because those are the guesses the agent chose from.
+
+These rules came from looking at validation games, so validation is not an independent test of them. With 141 puzzles, a difference under about 4 wins is noise. The held-out test split is still unplayed.
+
+Reports: `reports/network_feedback_rules_seed{7,17,27}_rl.json` (after DQN) and `reports/network_feedback_rules_seed{7,17,27}_supervised.json` (warm start only).
