@@ -7,12 +7,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from connections_rl.environment import ConnectionsEnv, GuessRecord, Observation
 from connections_rl.llm_solver import (
     PROVIDERS,
     AnthropicChat,
     Completion,
+    GuessDecision,
     LLMSolver,
     active_one_away,
     build_prompt,
@@ -30,14 +33,16 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "data/puzzles/example.json"
 class ScriptedModel:
     """Return queued replies; record the prompts it was given."""
 
-    def __init__(self, replies: list[str]) -> None:
+    def __init__(self, replies: list[str], stop_reason: str | None = None) -> None:
         self._replies = list(replies)
+        self._stop_reason = stop_reason
         self.prompts: list[list[dict]] = []
 
     def complete(self, system: str, messages: list[dict]) -> Completion:
-        self.prompts.append(messages)
+        self.prompts.append(list(messages))
         reply = self._replies.pop(0) if self._replies else "{}"
-        return Completion(reply, input_tokens=10, output_tokens=5)
+        return Completion(reply, input_tokens=10, output_tokens=5,
+                          stop_reason=self._stop_reason)
 
 
 class PerfectModel:
@@ -67,9 +72,9 @@ class ParseGuessTests(unittest.TestCase):
         text = 'I think the colors go together.\n{"words": ["RED","BLUE","GREEN","GOLD"]}\nDone.'
         self.assertEqual(parse_guess(text), ["RED", "BLUE", "GREEN", "GOLD"])
 
-    def test_recovers_from_quoted_words(self) -> None:
+    def test_recovers_from_a_bracketed_list_of_quoted_words(self) -> None:
         self.assertEqual(
-            parse_guess('words are "RED" "BLUE" "GREEN" "GOLD" probably'),
+            parse_guess('words are ["RED", "BLUE", "GREEN", "GOLD"] probably'),
             ["RED", "BLUE", "GREEN", "GOLD"],
         )
 
@@ -89,7 +94,10 @@ class SolverTests(unittest.TestCase):
         solver = LLMSolver(model)
         guess, meta = solver.choose(self.observation)
         self.assertEqual(frozenset(guess), frozenset({"RED", "BLUE", "GREEN", "GOLD"}))
-        self.assertEqual(meta, {"attempts": 1, "fell_back": False})
+        self.assertEqual(meta, GuessDecision(
+            outcome="parsed", attempts=1, rationale=None,
+            last_reply='{"words": ["red", "blue", "green", "gold"]}', stop_reason=None,
+        ))
         self.assertTrue(set(guess).issubset(self.observation.remaining_words))
 
     def test_retries_then_accepts_valid_guess(self) -> None:
@@ -100,14 +108,14 @@ class SolverTests(unittest.TestCase):
         solver = LLMSolver(model, max_invalid_retries=2)
         guess, meta = solver.choose(self.observation)
         self.assertEqual(frozenset(guess), frozenset({"RED", "BLUE", "GREEN", "GOLD"}))
-        self.assertEqual(meta["attempts"], 2)
-        self.assertFalse(meta["fell_back"])
+        self.assertEqual(meta.attempts, 2)
+        self.assertEqual(meta.outcome, "parsed")
 
     def test_falls_back_to_a_legal_guess_when_model_never_complies(self) -> None:
         model = ScriptedModel(["garbage", "still garbage", "no json"])
         solver = LLMSolver(model, max_invalid_retries=2)
         guess, meta = solver.choose(self.observation)
-        self.assertTrue(meta["fell_back"])
+        self.assertEqual(meta.outcome, "fell_back")
         self.assertEqual(len(set(guess)), 4)
         self.assertTrue(set(guess).issubset(self.observation.remaining_words))
 
@@ -123,7 +131,7 @@ class SolverTests(unittest.TestCase):
         solver = LLMSolver(model)
         guess, meta = solver.choose(observation)
         self.assertNotEqual(frozenset(guess), frozenset(first))
-        self.assertFalse(meta["fell_back"])
+        self.assertEqual(meta.outcome, "parsed")
 
     def test_tokens_accumulate_across_turns(self) -> None:
         model = PerfectModel(EXAMPLE)
@@ -264,25 +272,205 @@ class ProviderWiringTests(unittest.TestCase):
 
 
 class EnvFileTests(unittest.TestCase):
-    def test_loads_keys_without_overriding_existing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    ENV_TEXT = (
+        '# comment\nCONNECTIONS_RL_FAKE_KEY="sk-made-up"\n'
+        "EMPTY_LINE_BELOW=\n\nALREADY=new\n"
+    )
+
+    def _load(self, environ: dict[str, str]) -> dict[str, str]:
+        """Load ENV_TEXT into an isolated copy of ``environ`` and return the result."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, environ, clear=True):
             path = Path(tmp) / ".env"
-            path.write_text(
-                '# comment\nDEEPSEEK_API_KEY="sk-secret"\nEMPTY_LINE_BELOW=\n\nALREADY=new\n',
-                encoding="utf-8",
-            )
-            self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
-            os.environ["ALREADY"] = "original"
-            try:
-                load_env_file(path)
-                self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "sk-secret")
-                self.assertEqual(os.environ["ALREADY"], "original")  # not overridden
-            finally:
-                os.environ.pop("DEEPSEEK_API_KEY", None)
-                os.environ.pop("ALREADY", None)
+            path.write_text(self.ENV_TEXT, encoding="utf-8")
+            load_env_file(path)
+            return dict(os.environ)
+
+    def test_loads_keys_without_overriding_existing(self) -> None:
+        loaded = self._load({"ALREADY": "original"})
+        self.assertEqual(loaded["CONNECTIONS_RL_FAKE_KEY"], "sk-made-up")
+        self.assertEqual(loaded["ALREADY"], "original")  # not overridden
+        self.assertEqual(loaded["EMPTY_LINE_BELOW"], "")
+
+    def test_a_key_already_in_the_environment_is_kept(self) -> None:
+        loaded = self._load({"CONNECTIONS_RL_FAKE_KEY": "from-shell"})
+        self.assertEqual(loaded["CONNECTIONS_RL_FAKE_KEY"], "from-shell")
+
+    def test_the_real_environment_is_restored_afterwards(self) -> None:
+        before = dict(os.environ)
+        self._load({})
+        # Compare without assertEqual so a failure never prints the environment.
+        self.assertTrue(dict(os.environ) == before, "the real environment changed")
 
     def test_missing_file_is_a_no_op(self) -> None:
         load_env_file(Path("/no/such/.env"))  # must not raise
+
+
+RETRY_RULES_TEXT = (
+    'Reply with ONLY the JSON object {"reason": "...", "words": [...]} containing '
+    "four distinct words copied exactly from the words still in play, none from a "
+    "group you already solved and not a combination you already guessed."
+)
+LEGAL_COLORS = '{"words": ["RED", "BLUE", "GREEN", "GOLD"]}'
+LEGAL_ANIMALS = '{"words": ["DOG", "CAT", "HORSE", "SHEEP"]}'
+
+
+class RetryMessageTests(unittest.TestCase):
+    """Each illegal reply is answered with the exact reason it was rejected."""
+
+    def setUp(self) -> None:
+        self.env = ConnectionsEnv(load_puzzle(EXAMPLE))
+        self.observation = self.env.reset(seed=7)
+
+    def _retry_message(self, illegal: str, legal: str, observation=None) -> str:
+        model = ScriptedModel([illegal, legal])
+        LLMSolver(model).choose(observation or self.observation)
+        return model.prompts[1][-1]["content"]
+
+    def _expected(self, problem: str) -> str:
+        return f"That was not a legal guess. {problem} {RETRY_RULES_TEXT}"
+
+    def test_a_reply_with_no_guess(self) -> None:
+        self.assertEqual(
+            self._retry_message("I am not sure.", LEGAL_COLORS),
+            self._expected('Your reply has no JSON object with a "words" list of four strings.'),
+        )
+
+    def test_a_guess_with_the_wrong_number_of_words(self) -> None:
+        self.assertEqual(
+            self._retry_message('{"words": ["RED", "BLUE", "GREEN"]}', LEGAL_COLORS),
+            self._expected("A guess needs exactly 4 words, and yours has 3."),
+        )
+
+    def test_a_word_not_in_play(self) -> None:
+        self.assertEqual(
+            self._retry_message('{"words": ["RED", "BLUE", "GREEN", "ZEBRA"]}', LEGAL_COLORS),
+            self._expected("These words are not in play: ZEBRA."),
+        )
+
+    def test_a_word_in_a_solved_group(self) -> None:
+        observation = self.env.step(("RED", "BLUE", "GREEN", "GOLD")).observation
+        self.assertEqual(
+            self._retry_message('{"words": ["RED", "DOG", "CAT", "HORSE"]}', LEGAL_ANIMALS,
+                                observation),
+            self._expected("These words are in a group you already solved: RED."),
+        )
+
+    def test_a_duplicate_word(self) -> None:
+        self.assertEqual(
+            self._retry_message('{"words": ["RED", "red", "GREEN", "GOLD"]}', LEGAL_COLORS),
+            self._expected("You used the same word more than once: RED."),
+        )
+
+    def test_a_combination_already_guessed(self) -> None:
+        observation = self.env.step(("RED", "DOG", "APPLE", "CIRCLE")).observation
+        self.assertEqual(
+            self._retry_message('{"words": ["RED", "DOG", "APPLE", "CIRCLE"]}', LEGAL_COLORS,
+                                observation),
+            self._expected("You already guessed this combination: RED, DOG, APPLE, CIRCLE."),
+        )
+
+
+class GuessDecisionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.observation = ConnectionsEnv(load_puzzle(EXAMPLE)).reset(seed=7)
+
+    def test_a_parsed_guess_keeps_its_reason(self) -> None:
+        reply = '{"reason": "colors", "words": ["RED", "BLUE", "GREEN", "GOLD"]}'
+        _, decision = LLMSolver(ScriptedModel([reply])).choose(self.observation)
+        self.assertEqual(decision.rationale, "colors")
+
+    def test_a_parsed_guess_without_a_reason_uses_its_prose(self) -> None:
+        reply = f"These are all colors.\n{LEGAL_COLORS}"
+        _, decision = LLMSolver(ScriptedModel([reply])).choose(self.observation)
+        self.assertEqual(decision.rationale, "These are all colors.")
+
+    def test_a_fallback_guess_has_no_rationale(self) -> None:
+        reply = ('These are all fruits. '
+                 '{"reason": "fruits", "words": ["APPLE", "BANANA", "BLUE", "ZEBRA"]}')
+        _, decision = LLMSolver(ScriptedModel([reply] * 3)).choose(self.observation)
+        self.assertEqual(decision.outcome, "fell_back")
+        self.assertIsNone(decision.rationale)
+
+    def test_a_fallback_guess_keeps_the_last_reply(self) -> None:
+        model = ScriptedModel(["first", "second", "third"])
+        _, decision = LLMSolver(model, max_invalid_retries=2).choose(self.observation)
+        self.assertEqual(decision.last_reply, "third")
+        self.assertEqual(decision.attempts, 3)
+
+    def test_last_reply_and_stop_reason_are_saved(self) -> None:
+        model = ScriptedModel([LEGAL_COLORS], stop_reason="end_turn")
+        _, decision = LLMSolver(model).choose(self.observation)
+        self.assertEqual(decision.last_reply, LEGAL_COLORS)
+        self.assertEqual(decision.stop_reason, "end_turn")
+
+    def test_a_cut_off_reply_records_max_tokens_as_the_stop_reason(self) -> None:
+        model = ScriptedModel(['{"words": ["RED", "BL'] * 3, stop_reason="max_tokens")
+        _, decision = LLMSolver(model).choose(self.observation)
+        self.assertEqual(decision.outcome, "fell_back")
+        self.assertEqual(decision.stop_reason, "max_tokens")
+
+
+class TurnRecordTests(unittest.TestCase):
+    def _first_turn(self, model) -> dict:
+        result = play_puzzle(EXAMPLE, LLMSolver(model, max_invalid_retries=0), seed=7)
+        return result["guesses"][0]
+
+    def test_each_turn_records_its_last_reply_and_stop_reason(self) -> None:
+        turn = self._first_turn(ScriptedModel([LEGAL_COLORS], stop_reason="end_turn"))
+        self.assertEqual(turn["last_reply"], LEGAL_COLORS)
+        self.assertEqual(turn["stop_reason"], "end_turn")
+
+    def test_each_turn_keeps_the_keys_the_web_app_and_scripts_read(self) -> None:
+        turn = self._first_turn(ScriptedModel([LEGAL_COLORS]))
+        for key in ("words", "feedback", "reward", "revealed_color",
+                    "attempts", "fell_back", "rationale"):
+            self.assertIn(key, turn)
+        self.assertIs(turn["fell_back"], False)
+
+    def test_a_fallback_turn_is_marked_and_has_no_rationale(self) -> None:
+        turn = self._first_turn(ScriptedModel(['These are fruits. {"words": ["X"]}']))
+        self.assertIs(turn["fell_back"], True)
+        self.assertIsNone(turn["rationale"])
+        self.assertEqual(turn["last_reply"], 'These are fruits. {"words": ["X"]}')
+
+
+class ResponseClient:
+    """A stub client whose ``messages.create`` returns or raises what it is given."""
+
+    def __init__(self, response=None, error: Exception | None = None) -> None:
+        self._response = response
+        self._error = error
+        self.messages = self
+
+    def create(self, **kwargs):
+        if self._error is not None:
+            raise self._error
+        return self._response
+
+
+def _response(stop_reason, text='{"words": ["A","B","C","D"]}'):
+    return SimpleNamespace(
+        stop_reason=stop_reason,
+        content=[SimpleNamespace(type="text", text=text)],
+        usage=SimpleNamespace(input_tokens=11, output_tokens=3),
+    )
+
+
+class AnthropicChatTests(unittest.TestCase):
+    def test_the_stop_reason_is_recorded(self) -> None:
+        chat = AnthropicChat(client=ResponseClient(_response("max_tokens")))
+        completion = chat.complete("sys", [])
+        self.assertEqual(completion.stop_reason, "max_tokens")
+        self.assertEqual(completion.text, '{"words": ["A","B","C","D"]}')
+
+    def test_a_refusal_returns_empty_text_with_its_stop_reason(self) -> None:
+        completion = AnthropicChat(client=ResponseClient(_response("refusal"))).complete("s", [])
+        self.assertEqual(completion, Completion("", 11, 3, "refusal"))
+
+    def test_a_non_string_stop_reason_is_dropped(self) -> None:
+        completion = AnthropicChat(client=ResponseClient(_response(42))).complete("s", [])
+        self.assertIsNone(completion.stop_reason)
 
 
 if __name__ == "__main__":
