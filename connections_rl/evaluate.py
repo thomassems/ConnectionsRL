@@ -97,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wordnet-data", type=Path)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--limit", type=int, help="evaluate only the first N sorted puzzles")
+    parser.add_argument("--feedback-rules", action="store_true",
+                        help="also skip guesses a one-away result has ruled out "
+                        "(guesses an incorrect result ruled out are always skipped)")
     parser.add_argument(
         "--split",
         choices=("train", "validation"),
@@ -151,7 +154,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     knowledge = WordNetKnowledgeCache.from_nltk(vectors)
     baseline = ClueBaseline(
-        MeaningClueProvider(knowledge), WordFormClueProvider(knowledge.contains)
+        MeaningClueProvider(knowledge), WordFormClueProvider(knowledge.contains),
+        feedback_rules=args.feedback_rules,
     )
     report = evaluate(paths, baseline, args.seed)
     manifest = args.puzzles / "manifest.json"
@@ -162,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         else "fasttext_subset" if args.vector_cache else None,
         "fasttext_source_sha256": vectors.metadata.get("source_sha256")
         if isinstance(vectors, FastTextSubsetVectors) else None,
+        "feedback_rules": args.feedback_rules,
         "seed": args.seed,
         "split": args.split,
         "split_sha256": split_sha256,

@@ -14,6 +14,7 @@ from torch import nn
 
 from .agent_input import ChannelSummary, summarize_clues
 from .environment import Observation
+from .feedback_rules import still_possible
 from .knowledge import VectorSource, WordNetKnowledgeCache
 from .meanings import MeaningClueProvider
 from .puzzle import Puzzle
@@ -66,6 +67,12 @@ class PuzzleFeatures:
             if set(candidate).issubset(remaining)
             and frozenset(candidate) not in previously_guessed
         ], dtype=np.int64)
+
+    def possible_indices(self, observation: Observation) -> np.ndarray:
+        """Legal candidates that no wrong-guess feedback has ruled out."""
+        legal = self.legal_indices(observation)
+        keep = still_possible([self.guess(index) for index in legal], observation.guess_history)
+        return legal[np.asarray(keep, dtype=bool)]
 
     def guess(self, index: int) -> tuple[str, str, str, str]:
         return tuple(self.words[int(i)] for i in self.candidates[index])  # type: ignore[return-value]

@@ -26,6 +26,7 @@ ASSETS = REPO_ROOT / "docs" / "assets"
 
 VALIDATION_COUNT = 141
 COLORS = ("yellow", "green", "blue", "purple")
+NETWORK_SEEDS = (7, 17, 27)
 
 # Agent series colors, held constant across every chart so a reader learns them
 # once. Chosen to stay distinguishable on both backgrounds.
@@ -33,6 +34,7 @@ SERIES = {
     "baseline": "#8c8f94",
     "vectors": "#5b8def",
     "network": "#e0922f",
+    "network_feedback_rules": "#c2410c",
     "llm": "#1f9d6b",
 }
 PUZZLE_COLORS = {
@@ -123,35 +125,57 @@ def gather() -> dict:
         load(f"deepseek_chat_val_{index}.json") for index in (1, 2, 3)
     ]
     repeated = load("repeated_rl_summary.json")
+    feedback_rules_reports = [
+        load(f"network_feedback_rules_seed{seed}_rl.json") for seed in NETWORK_SEEDS
+    ]
+    feedback_rules_runs = [report["validation"] for report in feedback_rules_reports]
 
-    for report in (wordnet, vectors, *llm_reports):
+    for report in (wordnet, vectors, *llm_reports, *feedback_rules_runs):
         if report["count"] != VALIDATION_COUNT:
             raise SystemExit(f"expected {VALIDATION_COUNT} puzzles, got {report['count']}")
+    for seed, report in zip(NETWORK_SEEDS, feedback_rules_reports):
+        check_feedback_rules_report(seed, report)
 
     network_wins = [report["validation_after_rl"]["wins"] for report in network_reports]
+    feedback_rules_wins = [run["wins"] for run in feedback_rules_runs]
     llm_wins = [report["wins"] for report in llm_reports]
 
     network_color = [
         solved_by_color_from_turns(report["validation_after_rl"])
         for report in network_reports
     ]
+    feedback_rules_color = [solved_by_color_from_turns(run) for run in feedback_rules_runs]
     llm_color = [solved_by_color_from_rates(report) for report in llm_reports]
 
     return {
         "wordnet": wordnet,
         "vectors": vectors,
         "network_wins": network_wins,
+        "network_feedback_rules_wins": feedback_rules_wins,
         "llm_wins": llm_wins,
         "by_color": {
             "baseline": solved_by_color_from_counts(wordnet),
             "vectors": solved_by_color_from_counts(vectors),
-            "network": {
-                color: mean(run[color] for run in network_color) for color in COLORS
-            },
-            "llm": {color: mean(run[color] for run in llm_color) for color in COLORS},
+            "network": mean_by_color(network_color),
+            "network_feedback_rules": mean_by_color(feedback_rules_color),
+            "llm": mean_by_color(llm_color),
         },
         "repeated": repeated,
     }
+
+
+def check_feedback_rules_report(seed: int, report: dict) -> None:
+    """The bar claims the trained network of each seed, replayed with the rules."""
+    if report.get("feedback_rules") is not True:
+        raise SystemExit(f"the seed {seed} network report was not run with the feedback rules")
+    if report.get("seed") != seed:
+        raise SystemExit(f"the seed {seed} network report holds seed {report.get('seed')}")
+    if ".supervised" in report.get("checkpoint", ""):
+        raise SystemExit(f"the seed {seed} network report replays a supervised-only checkpoint")
+
+
+def mean_by_color(runs: list[dict[str, float]]) -> dict[str, float]:
+    return {color: mean(run[color] for run in runs) for color in COLORS}
 
 
 # --- charts ----------------------------------------------------------------
@@ -170,6 +194,13 @@ def chart_wins(data: dict, path: Path) -> None:
             "network",
         ),
         (
+            "+ feedback rules",
+            "same network, no retraining",
+            mean(data["network_feedback_rules_wins"]),
+            (min(data["network_feedback_rules_wins"]), max(data["network_feedback_rules_wins"])),
+            "network_feedback_rules",
+        ),
+        (
             "Language model",
             "deepseek-chat, mean of 3 runs",
             mean(data["llm_wins"]),
@@ -178,20 +209,21 @@ def chart_wins(data: dict, path: Path) -> None:
         ),
     ]
 
-    width, height = 760, 310
     left, top = 196, 78
     plot_width = 468
     row_height = 46
     bar_height = 22
     max_value = 60  # a little headroom above the best run
+    footer_y = top + row_height * len(rows) + 34
+    width, height = 760, footer_y + 14
 
     def x_of(value: float) -> float:
         return left + plot_width * value / max_value
 
     parts = [
-        f'<text class="title" x="24" y="34">Puzzles won, out of 141</text>',
-        f'<text class="sub" x="24" y="56">Same 141 validation puzzles for every agent. '
-        f"Held-out test puzzles were not used.</text>",
+        '<text class="title" x="24" y="34">Puzzles won, out of 141</text>',
+        '<text class="sub" x="24" y="56">Same 141 validation puzzles for every agent. '
+        "Held-out test puzzles were not played.</text>",
     ]
 
     for tick in range(0, max_value + 1, 10):
@@ -240,7 +272,7 @@ def chart_wins(data: dict, path: Path) -> None:
         f'<line class="axis" x1="{left}" y1="{top - 6}" x2="{left}" y2="{baseline_y}"/>'
     )
     parts.append(
-        '<text class="sub" x="24" y="296">Whiskers show the best and worst individual run; '
+        f'<text class="sub" x="24" y="{footer_y}">Whiskers show the best and worst individual run; '
         "the rule baselines are deterministic.</text>"
     )
     path.write_text(svg(width, height, "\n".join(parts)), encoding="utf-8")
@@ -252,6 +284,7 @@ def chart_by_color(data: dict, path: Path) -> None:
         ("Rule baseline", "baseline"),
         ("+ vectors", "vectors"),
         ("Trained network", "network"),
+        ("+ feedback rules", "network_feedback_rules"),
         ("Language model", "llm"),
     ]
     by_color = data["by_color"]
@@ -260,8 +293,8 @@ def chart_by_color(data: dict, path: Path) -> None:
     left, top = 64, 96
     plot_width, plot_height = 660, 186
     group_width = plot_width / len(COLORS)
-    bar_width = 26
-    gap = 8
+    bar_width = 22
+    gap = 6
     bars_width = len(series) * bar_width + (len(series) - 1) * gap
 
     def y_of(rate: float) -> float:
