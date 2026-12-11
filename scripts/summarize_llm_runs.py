@@ -1,8 +1,10 @@
 """Compare LLM solver reports: variance across repeats and across models.
 
-Groups the given reports by (provider, model, effort). Repeated reports of
-the same configuration become a variance estimate; distinct configurations
-become a leaderboard. All reports must cover the same puzzle set.
+Groups the given reports by their full configuration (see ``CONFIG_FIELDS``).
+Repeated reports of the same configuration become a variance estimate;
+distinct configurations become a leaderboard. A report that lacks a field
+(older reports predate most of them) counts as "unknown" for it, and unknown
+never matches a real value. All reports must cover the same puzzle set.
 """
 
 from __future__ import annotations
@@ -11,20 +13,40 @@ import argparse
 import json
 from pathlib import Path
 from statistics import mean, pstdev
+from typing import Any
 
 COLORS = ("yellow", "green", "blue", "purple")
+CONFIG_FIELDS = (
+    "provider",
+    "model",
+    "effort",
+    "temperature",
+    "one_away_hint",
+    "max_invalid_retries",
+    "prompt_sha256",
+)
+
+
+class _Unknown:
+    """Stands in for a config field a report lacks. It equals only itself."""
+
+    def __repr__(self) -> str:
+        return "unknown"
+
+
+UNKNOWN = _Unknown()
 
 
 def _puzzle_ids(report: dict) -> list[str]:
     return sorted(result["puzzle_id"] for result in report["results"])
 
 
-def _config(report: dict) -> tuple[str, str, str]:
-    return (
-        report.get("provider", "anthropic"),
-        report["model"],
-        str(report.get("effort")),
-    )
+def _config(report: dict) -> tuple:
+    return tuple(report.get(name, UNKNOWN) for name in CONFIG_FIELDS)
+
+
+def _shown(value: object) -> object:
+    return "unknown" if value is UNKNOWN else value
 
 
 def _color_rate(report: dict, color: str) -> float:
@@ -59,19 +81,17 @@ def summarize(paths: list[Path]) -> dict:
     for path, report in reports:
         configs.setdefault(_config(report), []).append((path, report))
 
-    rows = []
-    for (provider, model, effort), runs in configs.items():
+    rows: list[dict[str, Any]] = []
+    for config, runs in configs.items():
         run_reports = [report for _, report in runs]
         # Across repeats: how deterministic is a win?
-        statuses = {pid: [] for pid in puzzle_ids}
+        statuses: dict[str, list[bool]] = {pid: [] for pid in puzzle_ids}
         for report in run_reports:
             for result in report["results"]:
                 statuses[result["puzzle_id"]].append(result["status"] == "won")
         won_flags = list(statuses.values())
         rows.append({
-            "provider": provider,
-            "model": model,
-            "effort": None if effort == "None" else effort,
+            **{name: _shown(value) for name, value in zip(CONFIG_FIELDS, config)},
             "runs": len(runs),
             "reports": [str(path) for path, _ in runs],
             "wins": _spread([r["wins"] for r in run_reports]),
@@ -83,6 +103,7 @@ def summarize(paths: list[Path]) -> dict:
                 for color in COLORS
             },
             "fallback_guesses": _spread([r.get("fallback_guesses", 0) for r in run_reports]),
+            "errors": _spread([r.get("errors", 0) for r in run_reports]),
             "total_estimated_cost_usd": round(sum(
                 r.get("estimated_cost_usd") or 0.0 for r in run_reports
             ), 4),
@@ -101,20 +122,33 @@ def summarize(paths: list[Path]) -> dict:
     }
 
 
+def _cell(value: object) -> str:
+    """Show one config value in a narrow table column."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return str(value)
+
+
 def _print_table(result: dict) -> None:
     header = (
-        f"{'provider/model':28} {'eff':4} {'runs':>4} {'wins(mean)':>10} "
-        f"{'win%':>6} {'groups':>7} {'reward':>7} {'purple%':>8}"
+        f"{'provider/model':28} {'eff':6} {'temp':7} {'hint':7} {'retries':7} "
+        f"{'prompt':8} {'runs':>4} {'wins(mean)':>10} {'win%':>6} {'groups':>7} "
+        f"{'reward':>7} {'purple%':>8} {'errors':>6}"
     )
     print(header)
     print("-" * len(header))
     for row in result["configurations"]:
         name = f"{row['provider']}/{row['model']}"[:28]
         print(
-            f"{name:28} {str(row['effort'] or '-'):4} {row['runs']:>4} "
+            f"{name:28} {_cell(row['effort']):6} {_cell(row['temperature']):7} "
+            f"{_cell(row['one_away_hint']):7} {_cell(row['max_invalid_retries']):7} "
+            f"{_cell(row['prompt_sha256'])[:8]:8} {row['runs']:>4} "
             f"{row['wins']['mean']:>10.1f} {row['win_rate']['mean']*100:>5.1f}% "
             f"{row['mean_groups_solved']['mean']:>7.2f} {row['mean_reward']['mean']:>+7.2f} "
-            f"{row['color_solve_rate']['purple']['mean']*100:>7.1f}%"
+            f"{row['color_solve_rate']['purple']['mean']*100:>7.1f}% "
+            f"{row['errors']['mean']:>6.1f}"
         )
 
 
