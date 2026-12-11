@@ -50,6 +50,30 @@ browser.
   calls the model API and costs tokens, so it needs the provider's key:
   `ANTHROPIC_API_KEY` or `DEEPSEEK_API_KEY`, in your environment or the repo's
   `.env` (same as the CLI). Only one live run happens at a time.
+- **Time limit**: a live run gets 10 minutes, the same time the UI waits.
+  After that the run makes no new model calls, its job shows
+  `"status": "error"` with `"timed_out": true`, and a new run can start. A
+  model call already in flight cannot be cancelled, so it may still finish.
+
+## Who can use the API
+
+The API answers only this machine:
+
+- Every request must have a `Host` header of `localhost`, `127.0.0.1` or
+  `[::1]`, on any port. Any other host gets `403`. This blocks DNS rebinding
+  (a trick where a website points its own domain name at your machine).
+- A POST with an `Origin` header must come from one of those hosts, over http
+  or https, for example `http://localhost:5173`. Any other origin, `null`
+  included, gets `403`. A POST without an `Origin` header (curl and other
+  local tools) is allowed.
+- The API sends no CORS headers, and `OPTIONS` gets `405`. Other websites
+  cannot read its responses or start a run.
+- The server only listens on a loopback address (`--host` defaults to
+  `127.0.0.1`). It refuses to start with any other `--host`, because other
+  machines could send a fake `Host` header.
+
+The Vite proxy forwards requests with `Host: 127.0.0.1:8000` and the page's
+own `Origin`, so the app passes both checks.
 
 ## API endpoints
 
@@ -58,7 +82,47 @@ browser.
 | GET | `/api/puzzles` | catalogue (date, NYT #, stored-solve count) |
 | GET | `/api/puzzles/{id}` | board (seeded word order) + answer key |
 | GET | `/api/puzzles/{id}/solves` | stored solves for that puzzle |
-| POST | `/api/puzzles/{id}/run` | run the agent live; body mirrors the CLI flags |
+| POST | `/api/puzzles/{id}/run` | start a live run: `202` with a `job_id` to poll |
+| GET | `/api/runs/{job_id}` | the run's `status` (`running`, `done` or `error`), its `progress`, and the `result` and `meta` when done |
+
+`{id}` must be a puzzle id from `data/puzzles/nyt/manifest.json`, such as
+`nyt-2023-06-12`. Anything else gets `404`.
 
 The board word order reproduces `ConnectionsEnv.reset(seed=7)`, so the grid
 matches what the agent saw.
+
+### Run options
+
+The POST body is a JSON object sent with `Content-Type: application/json`.
+Leave a key out to use its default. Send `{}` to use every default. An unknown
+key gets `400`.
+
+| Key | Allowed values | Default |
+| --- | --- | --- |
+| `provider` | `deepseek` or `anthropic` | `deepseek` |
+| `model` | a model of that provider in the solver's price table, for example `deepseek-chat` or `deepseek-reasoner` | the provider's default model |
+| `effort` | `low`, `medium`, `high`, `xhigh` or `max` (DeepSeek ignores it) | `medium` |
+| `temperature` | a number from 0 to 1 | the API's default |
+| `one_away_hint` | `true` or `false` (a JSON boolean, not a string) | `true` |
+| `max_tokens` | a whole number from 1 to 16384 | `2048` |
+| `seed` | only `7`, the seed the board uses | `7` |
+
+### Errors
+
+Every error from the routes above is JSON with an `error` message.
+
+| Status | When |
+| --- | --- |
+| `400` | a missing, repeated or non-numeric `Content-Length`; a body that is not a UTF-8 JSON object; or a bad option (the message names it) |
+| `403` | a `Host` that is not a loopback host, or a POST from another website's `Origin` |
+| `404` | an unknown path, a puzzle id that is not in the manifest, or an unknown run |
+| `405` | an `OPTIONS` request |
+| `408` | the body stopped arriving for 10 seconds |
+| `409` | a live run is already going. The body also holds that run's id: `{"error": "an agent run is already in progress", "job_id": "..."}` |
+| `413` | a body over 16 KB (16384 bytes) |
+| `415` | a POST without `Content-Type: application/json` |
+| `500` | an unexpected server error. The body says only `internal server error`. The server log has the error type and stack trace, but not the error message |
+
+A live run that fails shows `"status": "error"` on its job. A missing API key
+adds `"needs_api_key": true`. Any other failure gives a short message; the
+server log has the details.
